@@ -1,0 +1,75 @@
+# Started by start.sh, which also creates .env. See .env.example for every setting.
+name: ai-reviewer
+
+services:
+  n8n:
+    image: &n8n docker.n8n.io/n8nio/n8n:${N8N_VERSION:-2.27.4}
+    restart: unless-stopped
+    entrypoint: ["tini", "--", "sh", "-c", "node /app/keeper.mjs import && exec /docker-entrypoint.sh"]
+    # Only this computer can open the editor. GitHub comes in through the tunnel and the keeper.
+    ports:
+      - "127.0.0.1:${N8N_PORT:-5678}:5678"
+    environment: &settings
+      GITHUB_TOKEN: ${GITHUB_TOKEN:?Run ./start.sh first}
+      GITHUB_API_URL: ${GITHUB_API_URL:-https://api.github.com}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:?Run ./start.sh first}
+      REPOS: ${REPOS:?Run ./start.sh first}
+      MODEL: ${MODEL:-qwen2.5:7b}
+      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+      PUBLIC_URL: ${PUBLIC_URL:-}
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:?Run ./start.sh first}
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "true"
+      # The editor is plain http on localhost, and Safari refuses secure cookies there.
+      N8N_SECURE_COOKIE: "false"
+      GENERIC_TIMEZONE: ${TIMEZONE:-UTC}
+      # Extra reviews wait in line instead of overloading the model.
+      N8N_CONCURRENCY_PRODUCTION_LIMIT: ${MAX_PARALLEL_REVIEWS:-1}
+      # Runs contain code from pull requests, so delete them after a few days.
+      EXECUTIONS_DATA_PRUNE: "true"
+      EXECUTIONS_DATA_MAX_AGE: ${KEEP_RUNS_HOURS:-168}
+    extra_hosts: &host
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./keeper.mjs:/app/keeper.mjs:ro
+      - ./Github PR Workflow.json:/app/workflow.json:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:5678/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 120s
+
+  keeper:
+    image: *n8n
+    restart: unless-stopped
+    entrypoint: ["tini", "--", "node", "/app/keeper.mjs"]
+    environment: *settings
+    extra_hosts: *host
+    volumes:
+      - ./keeper.mjs:/app/keeper.mjs:ro
+    depends_on:
+      n8n:
+        condition: service_healthy
+
+  tunnel:
+    image: cloudflare/cloudflared:${CLOUDFLARED_VERSION:-latest}
+    restart: unless-stopped
+    # Without a token this is a free tunnel with a new address after each restart. The keeper handles that.
+    command: tunnel --no-autoupdate ${TUNNEL_TOKEN:+run}
+    environment:
+      TUNNEL_URL: http://keeper:8080
+      TUNNEL_METRICS: 0.0.0.0:2000
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+
+  # Only used when Ollama is not installed on the computer itself.
+  ollama:
+    image: ollama/ollama:${OLLAMA_VERSION:-latest}
+    profiles: [ollama]
+    restart: unless-stopped
+    volumes:
+      - ollama_data:/root/.ollama
+
+volumes:
+  n8n_data:
+  ollama_data:

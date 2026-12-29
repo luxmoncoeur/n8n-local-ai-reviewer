@@ -26,9 +26,10 @@ function build(workflow, files, { pr, settings } = {}) {
     Settings: [{ ...settingsOf(workflow), ...settings }], 'GitHub PR Webhook': [event(pr)],
   });
 }
-function format(workflow, jobs, replies, comments = [{}]) {
+function format(workflow, jobs, replies, comments = [{}], latest = 'abcdef1234') {
   return run(workflow, 'Format Review Comment', comments, {
     Settings: [settingsOf(workflow)], 'GitHub PR Webhook': [event()], 'Build Review Request': jobs, 'Review with AI Model': replies,
+    'Check Latest Commit': [{ head: { sha: latest } }],
   })[0];
 }
 const finding = (extra) => ({ file: 'a.js', code: '+bad()', problem: 'Breaks', fix: 'Fix it', severity: 'High', ...extra });
@@ -80,7 +81,7 @@ test('findings are checked against the diff, sorted, linked and cannot ping peop
   ])]);
   assert.equal(findings, 3);
   assert.match(body, /1\. \*\*High\*\* · \[`a\.js:11-12`\]\(https:\/\/gh\/me\/demo\/blob\/abcdef1234\/a\.js#L11-L12\)/);
-  assert.match(body, /`a\.js` \(deleted line\)/);
+  assert.match(body, /`a\.js:11`\]\(\S+#L11\) \(removed code\)\n {3}Check removed/);
   assert.match(body, /3\. \*\*Medium\*\* · \[`a\.js:12`\]/);
   assert.match(body, /1 finding\(s\) left out/);
   assert.doesNotMatch(body, /@octocat/);
@@ -92,6 +93,7 @@ test('partial and joined quotes are matched, invented code is not', () => {
   const lineOf = (code) => format(local, jobs, [ollama([finding({ file: 'b.js', code })])]).body.match(/`b\.js:([\d-]+)`/)?.[1];
   assert.equal(lineOf('runCommand("tar '), '1');
   assert.equal(lineOf('runCommand("tar " + name); return done(name);'), '1-2');
+  assert.equal(lineOf('1 + runCommand("tar " + name)"\';'), '1');
   assert.equal(lineOf('name'), undefined);
   assert.equal(lineOf('runCommand("rm " + name);'), undefined);
 });
@@ -108,12 +110,18 @@ test('the hosted comment adds up tokens and cost, and accepts fenced or reasonin
   assert.match(body, /output limit/);
 });
 
-test('partial failures are shown and complete failures stop the run', () => {
+test('partial failures are shown, complete failures post a notice and then fail the run', () => {
   const [job] = build(hosted, [file('a.js', patch)]);
   const error = { error: { message: '402 no credit' } };
   assert.match(format(hosted, [job, job], [openai('{"findings":[]}'), error]).body, /1 of 2 parts of this review failed/);
-  assert.throws(() => format(hosted, [job], [error]), /402 no credit/);
-  assert.throws(() => format(hosted, [job], [openai('Looks good!')]), /review failed/);
+  for (const [reply, reason] of [[error, /402 no credit/], [openai('Looks good!'), /JSON/]]) {
+    const result = format(hosted, [job], [reply]);
+    assert.match(result.body, /could not be completed/);
+    assert.doesNotMatch(result.body, /402|No (significant|confirmed) issues/);
+    assert.match(result.failure, reason);
+    assert.throws(() => run(hosted, 'Stop if Review Failed', [{}], { 'Format Review Comment': [result] }), reason);
+  }
+  assert.equal(format(hosted, [job], [openai('{"findings":[]}')]).failure, null);
 });
 
 test('a new push updates our comment but never one written by a stranger', () => {
@@ -122,4 +130,43 @@ test('a new push updates our comment but never one written by a stranger', () =>
   const post = (comments) => { const { method, url } = format(local, jobs, [ollama([])], comments); return [method, url]; };
   assert.deepEqual(post([old('NONE'), old('OWNER')]), ['PATCH', 'https://gh/OWNER']);
   assert.deepEqual(post([old('NONE'), old('OWNER', 'Hosted AI Code Review')]), ['POST', 'https://gh/comments']);
+});
+
+test('renamed or moved code is not reported as removed, a changed comparison is', () => {
+  const count = (removed, added) => {
+    const jobs = build(local, [file('c.js', `@@ -1,1 +1,1 @@\n-${removed}\n+${added}`)]);
+    return format(local, jobs, [ollama([finding({ file: 'c.js', code: removed })])]).findings;
+  };
+  assert.equal(count('const r = load(id);', 'const result = load(id);'), 0);
+  assert.equal(count("return role === 'admin';", "if (role = 'admin') return true;"), 1);
+  assert.equal(count('app.delete(path, requireAdmin, remove);', 'app.delete(path, remove);'), 1);
+});
+
+test('an older run never replaces the review of a newer push', () => {
+  const jobs = build(local, [file('a.js', patch)]);
+  assert.equal(format(local, jobs, [ollama([])], [{}], 'newer'), undefined);
+});
+
+test('findings from every list are used once', () => {
+  const jobs = build(local, [file('a.js', patch)]);
+  const content = JSON.stringify({ security: [finding()], logic: [finding(), finding({ code: '+worse()' })], errors: [], removed: [] });
+  assert.equal(format(local, jobs, [{ message: { content } }]).findings, 2);
+});
+
+test('team rules reach the model only when they are set', () => {
+  const prompt = (teamRules) => build(local, [file('a.js', patch)], { settings: { teamRules } })[0].request.messages[0].content;
+  assert.match(prompt('- Never use console.log'), /team rules[\s\S]*- Never use console\.log$/);
+  assert.doesNotMatch(prompt(' '), /team rules/);
+});
+
+test('the commit status passes only a complete review without High findings', () => {
+  const jobs = build(local, [file('a.js', patch)]);
+  const state = (replies, all = jobs) => format(local, all, replies).status.state;
+  assert.equal(state([ollama([])]), 'success');
+  assert.equal(state([ollama([finding({ severity: 'Medium' })])]), 'success');
+  assert.equal(state([ollama([finding()])]), 'failure');
+  assert.equal(state([{ error: 'offline' }]), 'error');
+  assert.equal(state([ollama([]), { error: 'offline' }], [jobs[0], jobs[0]]), 'error');
+  assert.equal(state([{ ...ollama([]), done_reason: 'length' }]), 'error');
+  assert.equal(state([ollama([])], build(local, [file('a.js', patch), file('huge.js')])), 'error');
 });

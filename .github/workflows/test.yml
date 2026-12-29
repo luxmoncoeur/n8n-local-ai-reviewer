@@ -1,0 +1,27 @@
+name: Tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test
+      - run: node --check benchmark.mjs
+      - run: sh -n start.sh
+      - run: docker compose config --quiet
+        env:
+          REPOS: me/demo
+          GITHUB_TOKEN: test
+          WEBHOOK_SECRET: test
+          N8N_ENCRYPTION_KEY: test
